@@ -29,6 +29,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 JST = timezone(timedelta(hours=9))
 SID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+# Phase 6: model slug syntax, validated on the serve side at session
+# creation (first layer of the injection defence; the worker also
+# checks the slug against the live `agy models` catalog and passes it
+# through shlex.quote).
+MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 MAX_BODY = 512 * 1024
 TERMINAL = {"COMPLETED", "NEED_HUMAN", "LIMIT_REACHED", "STAGNATED",
             "ABORTED", "EXPIRED", "ERROR"}
@@ -86,7 +91,7 @@ class Store:
             self.cond.notify_all()
 
     # -- lifecycle ------------------------------------------------------
-    def create(self, sid, brief, max_turns, ttl_sec):
+    def create(self, sid, brief, max_turns, ttl_sec, model=None):
         if not SID_RE.match(sid or ""):
             return None, "bad session_id"
         with self._lock(sid):
@@ -99,6 +104,7 @@ class Store:
                   "max_turns": max_turns, "current_turn": 0,
                   "next_expected_turn": 1, "next_actor": "gemini",
                   "lease_until": None, "stop_reason": None,
+                  "model": model, "failure_class": None,
                   "lease_epoch": 0, "attempt_id": None, "lease_sec": None,
                   "created_at": now_iso(),
                   "expires_at": datetime.fromtimestamp(
@@ -139,13 +145,23 @@ class Store:
     def _log(line):
         print(line, flush=True)
 
-    def claim(self, sid, lease_sec):
+    def claim(self, sid, lease_sec, supports_model=False):
         with self._lock(sid):
             st = self._read_state(sid)
             if st is None:
                 return None, 404
             self._reap(sid, st)
             if st["status"] != "WAITING_GEMINI":
+                return None, 409
+            # Phase 6 claim fence: a session created with a model
+            # must never be claimed by a worker that does not declare
+            # model support -- an old worker would silently run it
+            # with the default model. Sessions without a model are
+            # claimable by any worker, as before.
+            if st.get("model") is not None and not supports_model:
+                self._log(f"RELAY sid={sid} result=409 "
+                          f"reason=model_unsupported_worker turn=- "
+                          f"actor=gemini")
                 return None, 409
             epoch = int(st.get("lease_epoch") or 0) + 1
             st["lease_epoch"] = epoch
@@ -201,7 +217,7 @@ class Store:
         return None
 
     def post_turn(self, sid, turn_number, actor, content, idem_key,
-                  lease_epoch=None, attempt_id=None):
+                  lease_epoch=None, attempt_id=None, model=None):
         with self._lock(sid):
             st = self._read_state(sid)
             if st is None:
@@ -263,7 +279,8 @@ class Store:
                 {"turn": turn_number, "actor": actor, "file": fname,
                  "idempotency_key": idem_key or f"{sid}:{turn_number}:{actor}",
                  "sha256": sha, "signal": sig, "created_at": now_iso(),
-                 "attempt_id": attempt_id, "lease_epoch": lease_epoch})
+                 "attempt_id": attempt_id, "lease_epoch": lease_epoch,
+                 "model": model})
             st["current_turn"] = turn_number
             st["lease_until"] = None
             # stop conditions, judged centrally here
@@ -291,14 +308,22 @@ class Store:
             self._touch(sid, st)
             return st, 202, "accepted"
 
-    def abort(self, sid, reason):
+    def abort(self, sid, reason, status=None, failure_class=None):
         with self._lock(sid):
             st = self._read_state(sid)
             if st is None:
                 return None, 404
             if st["status"] not in TERMINAL:
-                st["status"] = "ABORTED"
+                # Phase 6: the caller may route the stop to a
+                # specific terminal status (ABORTED for
+                # invalid_model, NEED_HUMAN for model_unavailable)
+                # and attach a machine-readable failure_class.
+                # Anything else falls back to the historical ABORTED.
+                st["status"] = (status if status in
+                                ("ABORTED", "NEED_HUMAN") else "ABORTED")
                 st["stop_reason"] = reason or "abort"
+                if failure_class is not None:
+                    st["failure_class"] = failure_class
                 st["next_actor"] = None
                 self._summary(sid, st)
                 self._touch(sid, st)
@@ -337,6 +362,7 @@ class Store:
     def _summary(self, sid, st):
         lines = [f"# セッション {sid} 最終まとめ", "",
                  f"- 状態: {st['status']}（理由: {st.get('stop_reason')}）",
+                 f"- モデル: {st.get('model') or 'default'}",
                  f"- ターン数: {st['current_turn']} / 上限 {st['max_turns']}",
                  f"- 開始: {st['created_at']}", ""]
         for t in st["turns"]:
@@ -355,7 +381,8 @@ class Store:
                                 "current_turn": st["current_turn"],
                                 "next_expected_turn":
                                     st["next_expected_turn"],
-                                "next_actor": st["next_actor"]})
+                                "next_actor": st["next_actor"],
+                                "model": st.get("model")})
         return out
 
 
@@ -368,6 +395,14 @@ class Cfg:
         self.base = args.base.rstrip("/")
         self.lease_sec = args.lease_sec
         self.agy_command = args.agy_command
+        self.agy_models_command = getattr(
+            args, "agy_models_command", "agy models")
+        self.model_cache_ttl = float(getattr(
+            args, "model_cache_ttl_sec", 300))
+        self.model_miss_cooldown = float(getattr(
+            args, "model_miss_cooldown_sec", 45))
+        self.model_fetch_timeout = float(getattr(
+            args, "model_fetch_timeout_sec", 20))
         self.agy_timeout = args.agy_timeout
         self.poll_sec = args.poll_sec
         self.heartbeat_sec = getattr(args, "heartbeat_sec", 60)
@@ -463,6 +498,8 @@ def make_handler(store, token):
                         "next_actor": st["next_actor"],
                         "is_terminal": st["status"] in TERMINAL,
                         "stop_reason": st["stop_reason"],
+                        "model": st.get("model"),
+                        "failure_class": st.get("failure_class"),
                         "lease_epoch": st.get("lease_epoch"),
                         "attempt_id": st.get("attempt_id"),
                         "suggested_poll_sec": 10})
@@ -492,18 +529,34 @@ def make_handler(store, token):
                 brief = body.get("brief", "")
                 if not brief.strip():
                     return self._send(400, {"error": "empty brief"})
+                # Phase 6: only an omitted key or an explicit null
+                # means "no model specified". An empty/blank string
+                # or a non-string is a client bug (e.g. an unset
+                # shell variable) and is rejected with 400 instead of
+                # silently falling back to the default model; a
+                # string must also pass the slug syntax check.
+                model = body.get("model")
+                if model is not None:
+                    if (not isinstance(model, str)
+                            or not model.strip()
+                            or not MODEL_RE.match(model)):
+                        return self._send(400, {"error": "bad model"})
                 st, e = store.create(sid, brief,
                                      int(body.get("max_turns", 6)),
-                                     int(body.get("ttl_sec", 86400)))
+                                     int(body.get("ttl_sec", 86400)),
+                                     model=model)
                 if e:
                     return self._send(409, {"error": e})
                 return self._send(202, {"session_id": sid,
-                                        "status": st["status"]})
+                                        "status": st["status"],
+                                        "model": st.get("model")})
             if len(parts) == 4 and parts[:2] == ["v1", "sessions"]:
                 sid, action = parts[2], parts[3]
                 if action == "claim":
-                    st, code = store.claim(sid, int(body.get(
-                        "lease_sec", 600)))
+                    st, code = store.claim(
+                        sid, int(body.get("lease_sec", 600)),
+                        supports_model=body.get(
+                            "supports_model") is True)
                     if st is None:
                         return self._send(code, {"error": "cannot claim"})
                     return self._send(200, {"status": st["status"],
@@ -511,7 +564,8 @@ def make_handler(store, token):
                                             "lease_epoch": st.get(
                                                 "lease_epoch"),
                                             "attempt_id": st.get(
-                                                "attempt_id")})
+                                                "attempt_id"),
+                                            "model": st.get("model")})
                 if action == "heartbeat":
                     le = body.get("lease_epoch")
                     st, code, msg = store.extend_lease(
@@ -525,7 +579,10 @@ def make_handler(store, token):
                                                 "lease_epoch"),
                                             "message": msg})
                 if action == "abort":
-                    st, code = store.abort(sid, body.get("reason", "abort"))
+                    st, code = store.abort(
+                        sid, body.get("reason", "abort"),
+                        status=body.get("status"),
+                        failure_class=body.get("failure_class"))
                     if st is None:
                         return self._send(code, {"error": "no session"})
                     return self._send(200, {"status": st["status"]})
@@ -539,7 +596,8 @@ def make_handler(store, token):
                         body.get("actor", ""), content,
                         body.get("idempotency_key", ""),
                         lease_epoch=int(le) if le is not None else None,
-                        attempt_id=body.get("attempt_id"))
+                        attempt_id=body.get("attempt_id"),
+                        model=body.get("model"))
                     if st is None:
                         return self._send(code, {"error": msg})
                     return self._send(code, {"status": st["status"],
@@ -663,8 +721,8 @@ class LeaseHeartbeat(threading.Thread):
 
 def build_prompt(transcript):
     return (
-        "以下は AI 同士の指示リレーの履歴です。あなたは Gemini として、"
-        "最新の指示に答えてください。\n"
+        "以下は AI 同士の指示リレーの履歴です。あなたは回答担当の AI "
+        "として、最新の指示に答えてください。\n"
         "・作業は読み取り専用モードで実行されます。ファイルの作成・変更は"
         "できません。本文のみで回答してください。\n"
         "・成果物（文章・データ・コード等）は必ず返答本文に書いてください。"
@@ -676,15 +734,246 @@ def build_prompt(transcript):
         "書いてください。\n\n" + transcript)
 
 
-def run_agy(cfg, transcript, sid, heartbeat=None):
+# ------------------------------------------------------------------
+# Phase 6: model routing (catalog check + CLI failure classification)
+
+# Patterns that mark a CLI failure as model_unavailable (quota
+# exhausted / model-side unavailable). EMPTY on purpose: the actual
+# agy output for quota exhaustion has never been measured, and a
+# guessed pattern could misclassify plain network/timeout failures.
+# Until a real sample is captured from the worker logs, every
+# ambiguous CLI failure falls back to the generic agy_failed class
+# (the conservative side, per the Phase 6 plan).
+MODEL_UNAVAILABLE_PATTERNS = []
+
+# Patterns for the case where agy itself rejects the model slug.
+# These ARE measured (2026-12-22, on the user's Mac, running
+# `agy -p "test" --model invalid-model-probe-xyz
+# --output-format json`): exit code 1, stderr starting with
+# 'error: invalid model selection (...): model <slug> is not
+# recognized as a known model or custom model in settings', and a
+# JSON stdout whose status is "ERROR" and whose error field carries
+# the same wording. See phase6/agy-error-measurement-20261222.md.
+AGY_INVALID_MODEL_PATTERNS = [
+    r"invalid model selection",
+    r"is not recognized as a known model or custom model",
+]
+
+
+class AgyFailure(Exception):
+    """agy exited nonzero. Carries the exit code and the output
+    tails so the caller can classify the failure and log the
+    evidence. str() keeps the historical 'agy exit N: <tail>'
+    format."""
+
+    def __init__(self, returncode, stderr_tail, stdout_tail=""):
+        super().__init__(f"agy exit {returncode}: {stderr_tail}")
+        self.returncode = returncode
+        self.stderr_tail = stderr_tail
+        self.stdout_tail = stdout_tail
+
+
+def classify_cli_failure(returncode, stderr_text, stdout_text="",
+                         unavailable_patterns=None,
+                         invalid_patterns=None):
+    """Classify a failed agy run as 'invalid_model' (agy-side
+    detection), 'model_unavailable', or the generic 'agy_failed'.
+
+    Patterns are injectable for unit tests; None means the module
+    defaults. The measured invalid-model wording is searched in
+    both stderr and the raw stdout (the JSON error field carries
+    the same text). model_unavailable patterns default to empty,
+    so nothing is classified as such until a real quota-exhaustion
+    sample has been measured and added.
+    """
+    if invalid_patterns is None:
+        invalid_patterns = AGY_INVALID_MODEL_PATTERNS
+    if unavailable_patterns is None:
+        unavailable_patterns = MODEL_UNAVAILABLE_PATTERNS
+    blob = (stderr_text or "") + "\n" + (stdout_text or "")
+    for pat in invalid_patterns:
+        if re.search(pat, blob):
+            return "invalid_model"
+    for pat in unavailable_patterns:
+        if re.search(pat, blob):
+            return "model_unavailable"
+    return "agy_failed"
+
+
+def parse_models_output(text):
+    """Extract model slugs from `agy models` output.
+
+    The exact output format is not pinned down, so parsing is
+    liberal: JSON (a list of strings, or of objects with an
+    id/slug/name field) is tried first; otherwise every
+    whitespace-separated token that fully matches the slug syntax
+    AND contains a separator (-, _ or .) is collected, which keeps
+    plain display-name words ('Gemini', 'Available', ...) out.
+    Returns a set; an empty set means the output could not be
+    understood, which the caller treats as a catalog fetch failure
+    (never as 'the catalog is empty').
+    """
+    slugs = set()
+    text = (text or "").strip()
+    if not text:
+        return slugs
+    try:
+        obj = json.loads(text)
+    except Exception:
+        obj = None
+    if isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, str) and MODEL_RE.match(item):
+                slugs.add(item)
+            elif isinstance(item, dict):
+                for key in ("id", "slug", "name", "model"):
+                    v = item.get(key)
+                    if isinstance(v, str) and MODEL_RE.match(v):
+                        slugs.add(v)
+                        break
+        return slugs
+    for line in text.splitlines():
+        for tok in re.split(r"\s+", line.strip()):
+            tok = tok.strip(",;:()[]{}<>\"'")
+            if MODEL_RE.match(tok) and any(c in tok for c in "-_."):
+                slugs.add(tok)
+    return slugs
+
+
+class ModelCatalog:
+    """Worker-side view of the `agy models` catalog, cached in
+    process. check(slug) returns one of:
+      'ok'       slug is in the catalog; run it
+      'invalid'  the catalog was force-refetched after the miss
+                 cooldown and the slug is definitively absent
+      'deferred' slug is missing from the cached catalog; the miss
+                 cooldown has not elapsed yet, so no verdict
+      'unknown'  the catalog could not be fetched and no usable
+                 cache exists; the caller must NOT treat this as
+                 invalid (skip the session this poll cycle instead)
+    A fetch failure (timeout, nonzero exit, empty/unparseable
+    output) never produces 'invalid'.
+    """
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.cache = None
+        self.cache_at = 0.0
+        self._miss = {}   # slug -> {"at": float, "refetched": bool}
+        self._stale_warned_at = 0.0
+
+    def _fetch(self):
+        """Run the models command once. Returns a non-empty set of
+        slugs, or None on any failure."""
+        try:
+            p = subprocess.run(
+                self.cfg.agy_models_command, shell=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, timeout=self.cfg.model_fetch_timeout)
+        except Exception as e:
+            print(f"model catalog: fetch failed: {e}", flush=True)
+            return None
+        if p.returncode != 0:
+            print(f"model catalog: fetch exit {p.returncode}: "
+                  f"{(p.stderr or '')[-200:]}", flush=True)
+            return None
+        slugs = parse_models_output(p.stdout or "")
+        if not slugs:
+            print("model catalog: fetch produced no slugs "
+                  "(empty or unparseable output)", flush=True)
+            return None
+        return slugs
+
+    def _catalog(self):
+        """Best current catalog: a fresh fetch when the cache has
+        expired; on fetch failure, fall back to the last good cache
+        rather than risk judging valid slugs against nothing."""
+        now = time.time()
+        if (self.cache is not None
+                and now - self.cache_at <= self.cfg.model_cache_ttl):
+            return self.cache
+        fresh = self._fetch()
+        if fresh is not None:
+            self.cache, self.cache_at = fresh, now
+            return fresh
+        if self.cache is not None:
+            if now - self._stale_warned_at > 60:
+                self._stale_warned_at = now
+                print("model catalog: fetch failed; using stale "
+                      "cache", flush=True)
+            return self.cache
+        return None
+
+    def check(self, slug):
+        cat = self._catalog()
+        if cat is None:
+            return "unknown"
+        if slug in cat:
+            self._miss.pop(slug, None)
+            return "ok"
+        now = time.time()
+        m = self._miss.get(slug)
+        if m is None:
+            self._miss[slug] = {"at": now, "refetched": False}
+            print(f"model catalog: {slug} not in catalog; one "
+                  f"forced refetch after the miss cooldown",
+                  flush=True)
+            return "deferred"
+        if not m["refetched"]:
+            if now - m["at"] < self.cfg.model_miss_cooldown:
+                return "deferred"
+            fresh = self._fetch()
+            if fresh is None:
+                # Cannot confirm either way; stay deferred and
+                # retry after another cooldown.
+                m["at"] = now
+                return "deferred"
+            self.cache, self.cache_at = fresh, time.time()
+            m["refetched"] = True
+            if slug in fresh:
+                self._miss.pop(slug, None)
+                return "ok"
+            return "invalid"
+        return "invalid"
+
+
+def build_agy_command(cfg, prompt_text, model=None):
+    """Assemble the agy command line, injecting the model per the
+    Phase 6 rules:
+      - no model requested: the template is used as-is and no
+        --model is added (a {model} placeholder, if present, is
+        replaced by nothing)
+      - a {model} placeholder is present: it is replaced by the
+        shlex-quoted slug
+      - otherwise the slug is appended as `--model <quoted slug>`
+      - if there is no placeholder and the template already
+        contains --model, requesting a model is a configuration
+        error (duplicate --model)
+    The slug always goes through shlex.quote because the command
+    runs with shell=True.
+    """
+    import shlex
+    cmd = cfg.agy_command
+    if "{model}" in cmd:
+        cmd = cmd.replace("{model}",
+                          shlex.quote(model) if model else "")
+    elif model:
+        if "--model" in cmd:
+            raise RuntimeError(
+                "agy command already contains --model; refusing to "
+                "add a duplicate")
+        cmd = cmd + " --model " + shlex.quote(model)
+    return cmd.replace("{prompt}", shlex.quote(prompt_text))
+
+
+def run_agy(cfg, transcript, sid, heartbeat=None, model=None):
     """Run agy under lease supervision.
 
     If the heartbeat reports the lease is lost (409), the agy process
     is terminated and LeaseLost is raised; the caller must not spool.
+    A nonzero exit raises AgyFailure (exit code + output tails).
     """
-    import shlex
-    cmd = cfg.agy_command.replace(
-        "{prompt}", shlex.quote(build_prompt(transcript)))
+    cmd = build_agy_command(cfg, build_prompt(transcript), model)
     p = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, text=True)
     started = time.time()
@@ -712,7 +1001,8 @@ def run_agy(cfg, transcript, sid, heartbeat=None):
             pass
         raise
     if p.returncode != 0:
-        raise RuntimeError(f"agy exit {p.returncode}: {(err or '')[-300:]}")
+        raise AgyFailure(p.returncode, (err or "")[-300:],
+                         (out or "")[-2000:])
     text = extract_text(out or "")
     if not text.strip():
         raise RuntimeError("agy produced empty output")
@@ -725,11 +1015,13 @@ def _spool_name(sid, turn, attempt_id):
     return f"{sid}_turn{turn}_{safe}.json"
 
 
-def spool_save(cfg, sid, turn, attempt_id, lease_epoch, idem_key, content):
+def spool_save(cfg, sid, turn, attempt_id, lease_epoch, idem_key, content,
+               model=None):
     os.makedirs(cfg.spool_dir, exist_ok=True)
     obj = {"session_id": sid, "turn_number": turn, "actor": "gemini",
            "attempt_id": attempt_id, "lease_epoch": lease_epoch,
            "idempotency_key": idem_key, "content": content,
+           "model": model,
            "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
            "saved_at": now_iso()}
     path = os.path.join(cfg.spool_dir, _spool_name(sid, turn, attempt_id))
@@ -776,7 +1068,8 @@ def deliver_spool(cfg, path, obj, lease_epoch, attempt_id, stats,
     payload = {"turn_number": obj["turn_number"], "actor": "gemini",
                "content": obj["content"],
                "idempotency_key": obj["idempotency_key"],
-               "lease_epoch": lease_epoch, "attempt_id": attempt_id}
+               "lease_epoch": lease_epoch, "attempt_id": attempt_id,
+               "model": obj.get("model")}
     delays = list(cfg.retry_delays)
     attempt = 0
     while True:
@@ -936,7 +1229,8 @@ def rescan_spools(cfg, stats):
                 continue
             code, r = http_json(cfg, "POST",
                                 f"/v1/sessions/{sid}/claim",
-                                {"lease_sec": cfg.lease_sec})
+                                {"lease_sec": cfg.lease_sec,
+                                 "supports_model": True})
             if code == 200:
                 lease_epoch = r.get("lease_epoch")
                 attempt_id = r.get("attempt_id")
@@ -989,6 +1283,7 @@ def worker_loop(cfg):
     # logged in this process; the skip notice is emitted only the
     # first time per pair (reset on worker restart).
     skip_notified = set()
+    catalog = ModelCatalog(cfg)
     try:
         rescan_spools(cfg, stats)
     except Exception as e:
@@ -1034,16 +1329,55 @@ def worker_loop(cfg):
                                   f"(startup rescan / human review "
                                   f"will handle it)", flush=True)
                         continue
+                    # Phase 6: if the session pins a model, verify
+                    # it against the agy catalog BEFORE claiming.
+                    # 'unknown' (catalog fetch failed and no cache)
+                    # and 'deferred' (miss cooldown still running)
+                    # skip this poll cycle without claiming and
+                    # without aborting; only a definitive miss after
+                    # the forced refetch aborts the session as
+                    # invalid_model (the CLI is never run).
+                    model = s.get("model")
+                    if model is not None:
+                        verdict = catalog.check(model)
+                        if verdict == "unknown":
+                            print(f"[{sid}] model check skipped: "
+                                  f"catalog unavailable; not "
+                                  f"claiming this cycle", flush=True)
+                            continue
+                        if verdict == "deferred":
+                            continue
+                        if verdict == "invalid":
+                            print(f"[{sid}] invalid_model: {model} "
+                                  f"not in agy catalog (after "
+                                  f"refetch); aborting session",
+                                  flush=True)
+                            try:
+                                http_json(
+                                    cfg, "POST",
+                                    f"/v1/sessions/{sid}/abort",
+                                    {"reason":
+                                         f"invalid_model: {model}",
+                                     "status": "ABORTED",
+                                     "failure_class": "invalid_model"})
+                            except Exception as e2:
+                                print(f"[{sid}] invalid_model abort "
+                                      f"failed: {e2}", flush=True)
+                            continue
                     code, r = http_json(cfg, "POST",
                                         f"/v1/sessions/{sid}/claim",
-                                        {"lease_sec": cfg.lease_sec})
+                                        {"lease_sec": cfg.lease_sec,
+                                         "supports_model": True})
                     if code != 200:
                         continue
                     lease_epoch = r.get("lease_epoch")
                     attempt_id = r.get("attempt_id")
+                    if r.get("model") is not None:
+                        model = r["model"]
                     n = s["current_turn"] + 1
                     print(f"[{sid}] claimed turn {n} "
-                          f"epoch={lease_epoch} attempt={attempt_id}",
+                          f"epoch={lease_epoch} attempt={attempt_id} "
+                          f"model={model or 'default'}",
                           flush=True)
                     hb = LeaseHeartbeat(cfg, sid, lease_epoch, attempt_id)
                     hb.start()
@@ -1051,7 +1385,8 @@ def worker_loop(cfg):
                         transcript = http_text(
                             cfg, f"/v1/sessions/{sid}/transcript")
                         stats["cli_runs"] += 1
-                        text = run_agy(cfg, transcript, sid, heartbeat=hb)
+                        text = run_agy(cfg, transcript, sid, heartbeat=hb,
+                                       model=model)
                     except LeaseLost:
                         hb.stop()
                         print(f"[{sid}] lease lost; agy terminated, "
@@ -1061,10 +1396,42 @@ def worker_loop(cfg):
                         hb.stop()
                         # Only a genuine CLI failure may abort.
                         print(f"[{sid}] agy error: {e}", flush=True)
+                        payload = {"reason": f"agy_failed: {e}"[:200]}
+                        if isinstance(e, AgyFailure):
+                            # Log the evidence (exit code + output
+                            # tails) so that unmeasured failure
+                            # shapes (e.g. quota exhaustion) can be
+                            # turned into classification patterns
+                            # later, from real samples.
+                            print(f"[{sid}] agy failure detail: "
+                                  f"exit={e.returncode} "
+                                  f"stderr_tail={e.stderr_tail!r} "
+                                  f"stdout_tail="
+                                  f"{e.stdout_tail[-300:]!r}",
+                                  flush=True)
+                            fclass = classify_cli_failure(
+                                e.returncode, e.stderr_tail,
+                                e.stdout_tail)
+                            if fclass == "invalid_model":
+                                # agy itself rejected the slug
+                                # (measured wording): definitive;
+                                # same terminal shape as a catalog
+                                # miss.
+                                payload = {
+                                    "reason":
+                                        f"invalid_model: {e}"[:200],
+                                    "status": "ABORTED",
+                                    "failure_class": "invalid_model"}
+                            elif fclass == "model_unavailable":
+                                payload = {
+                                    "reason":
+                                        f"model_unavailable: {e}"[:200],
+                                    "status": "NEED_HUMAN",
+                                    "failure_class": "model_unavailable"}
                         try:
                             http_json(cfg, "POST",
                                       f"/v1/sessions/{sid}/abort",
-                                      {"reason": f"agy_failed: {e}"[:200]})
+                                      payload)
                         except Exception as e2:
                             print(f"[{sid}] abort failed: {e2}",
                                   flush=True)
@@ -1076,12 +1443,14 @@ def worker_loop(cfg):
                         continue
                     idem = f"{sid}:{n}:gemini"
                     path = spool_save(cfg, sid, n, attempt_id,
-                                      lease_epoch, idem, text)
+                                      lease_epoch, idem, text,
+                                      model=model)
                     print(f"[{sid}] spooled turn {n} -> "
                           f"{os.path.basename(path)}", flush=True)
                     obj = {"session_id": sid, "turn_number": n,
                            "attempt_id": attempt_id,
-                           "idempotency_key": idem, "content": text}
+                           "idempotency_key": idem, "content": text,
+                           "model": model}
                     try:
                         outcome = deliver_spool(cfg, path, obj,
                                                 lease_epoch, attempt_id,
@@ -1123,6 +1492,22 @@ def main():
         "--settings " + os.path.expanduser(
             "~/gemini-relay/agy-allowlist.json") +
         " --output-format json --print-timeout 900s"))
+    ap.add_argument("--agy-models-command", default="agy models",
+                    help="command that lists the available model "
+                         "slugs (Phase 6 catalog check; replaceable "
+                         "for tests)")
+    ap.add_argument("--model-cache-ttl-sec", type=float, default=300,
+                    help="how long a fetched model catalog is "
+                         "reused before refetching")
+    ap.add_argument("--model-miss-cooldown-sec", type=float,
+                    default=45,
+                    help="cooldown before the one forced catalog "
+                         "refetch after a cache miss (30-60s by "
+                         "design)")
+    ap.add_argument("--model-fetch-timeout-sec", type=float,
+                    default=20,
+                    help="timeout for one catalog fetch (15-30s "
+                         "by design)")
     args = ap.parse_args()
     cfg = Cfg(args)
     if args.cmd in ("serve", "run"):
