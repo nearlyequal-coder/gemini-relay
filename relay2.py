@@ -13,6 +13,7 @@ with single curl requests; long-polling via GET status?wait=25.
 import argparse
 import difflib
 import hashlib
+import random
 import hmac
 import json
 import os
@@ -98,6 +99,7 @@ class Store:
                   "max_turns": max_turns, "current_turn": 0,
                   "next_expected_turn": 1, "next_actor": "gemini",
                   "lease_until": None, "stop_reason": None,
+                  "lease_epoch": 0, "attempt_id": None, "lease_sec": None,
                   "created_at": now_iso(),
                   "expires_at": datetime.fromtimestamp(
                       now_ts() + ttl_sec, JST).isoformat(timespec="seconds"),
@@ -133,6 +135,10 @@ class Store:
         if changed:
             self._touch(sid, st)
 
+    @staticmethod
+    def _log(line):
+        print(line, flush=True)
+
     def claim(self, sid, lease_sec):
         with self._lock(sid):
             st = self._read_state(sid)
@@ -141,10 +147,47 @@ class Store:
             self._reap(sid, st)
             if st["status"] != "WAITING_GEMINI":
                 return None, 409
+            epoch = int(st.get("lease_epoch") or 0) + 1
+            st["lease_epoch"] = epoch
+            st["attempt_id"] = f"a{epoch}-{secrets.token_hex(3)}"
+            st["lease_sec"] = lease_sec
             st["status"] = "RUNNING_GEMINI"
             st["lease_until"] = now_ts() + lease_sec
             self._touch(sid, st)
             return st, 200
+
+    def extend_lease(self, sid, lease_epoch, attempt_id):
+        """Heartbeat: extend lease_until only for the current epoch."""
+        with self._lock(sid):
+            st = self._read_state(sid)
+            if st is None:
+                return None, 404, "no session"
+            self._reap(sid, st)
+            if st["status"] != "RUNNING_GEMINI":
+                self._log(f"RELAY sid={sid} result=409 "
+                          f"reason=not_running turn=- actor=gemini "
+                          f"epoch={lease_epoch} attempt={attempt_id}")
+                return None, 409, "not_running"
+            if lease_epoch is None or int(lease_epoch) != int(
+                    st.get("lease_epoch") or 0):
+                self._log(f"RELAY sid={sid} result=409 "
+                          f"reason=stale_lease_epoch turn=- actor=gemini "
+                          f"epoch={lease_epoch} attempt={attempt_id}")
+                return None, 409, "stale_lease_epoch"
+            if attempt_id is not None and attempt_id != st.get(
+                    "attempt_id"):
+                # Not a rejection: the epoch matched, so the lease is
+                # extended, but the mismatch is logged so a stale or
+                # confused heartbeat sender can be traced afterwards.
+                self._log(f"RELAY sid={sid} "
+                          f"result=heartbeat-attempt-mismatch "
+                          f"turn=- actor=gemini epoch={lease_epoch} "
+                          f"attempt={attempt_id} "
+                          f"current_attempt={st.get('attempt_id')}")
+            width = min(int(st.get("lease_sec") or 600), 600)
+            st["lease_until"] = now_ts() + width
+            self._touch(sid, st)
+            return st, 200, "extended"
 
     @staticmethod
     def _signal(text):
@@ -157,26 +200,61 @@ class Store:
             return "NEED_HUMAN"
         return None
 
-    def post_turn(self, sid, turn_number, actor, content, idem_key):
+    def post_turn(self, sid, turn_number, actor, content, idem_key,
+                  lease_epoch=None, attempt_id=None):
         with self._lock(sid):
             st = self._read_state(sid)
             if st is None:
                 return None, 404, "no session"
-            self._reap(sid, st)
             sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            # Phase 1 verification order (step 1): an already-accepted
+            # turn (same turn number, actor and sha256) is duplicate-ok
+            # regardless of the current session state or lease state.
+            # This check runs before _reap()/state checks on purpose.
             for t in st["turns"]:
                 if t["turn"] == turn_number:
                     if t["sha256"] == sha and t["actor"] == actor:
+                        self._log(f"RELAY sid={sid} result=duplicate-ok "
+                                  f"turn={turn_number} actor={actor}")
                         return st, 200, "duplicate-ok"
+                    self._log(f"RELAY sid={sid} result=409 "
+                              f"reason=turn_exists_with_different_content "
+                              f"turn={turn_number} actor={actor}")
                     return None, 409, "turn exists with different content"
+            # Step 2: only for not-yet-accepted posts, validate state,
+            # lease_epoch and lease expiry.
+            self._reap(sid, st)
+
+            def conflict(msg, code=None):
+                reason = (code or msg).replace(" ", "_").replace(":", "")
+                self._log(f"RELAY sid={sid} result=409 reason={reason} "
+                          f"turn={turn_number} actor={actor}")
+                return None, 409, msg
+
             if st["status"] in TERMINAL:
-                return None, 409, f"terminal: {st['status']}"
+                return conflict(f"terminal: {st['status']}",
+                                code=f"terminal_{st['status']}")
             if turn_number != st["next_expected_turn"]:
-                return None, 409, "wrong turn_number"
+                return conflict("wrong turn_number")
             if actor != st["next_actor"]:
-                return None, 409, "wrong actor"
-            if actor == "gemini" and st["status"] != "RUNNING_GEMINI":
-                return None, 409, "gemini turn requires claim"
+                return conflict("wrong actor")
+            if actor == "gemini":
+                if st["status"] != "RUNNING_GEMINI":
+                    return conflict("gemini turn requires claim",
+                                    code="gemini_turn_requires_claim")
+                cur_epoch = int(st.get("lease_epoch") or 0)
+                if lease_epoch is None:
+                    # Tightened fencing: once a session carries a
+                    # lease_epoch (>= 1), a gemini post without one is
+                    # rejected. Sessions in the old format (no
+                    # lease_epoch, i.e. 0) still pass, for backward
+                    # compatibility with pre-Phase-1 state files.
+                    if cur_epoch >= 1:
+                        return conflict("stale_lease_epoch")
+                elif int(lease_epoch) != cur_epoch:
+                    return conflict("stale_lease_epoch")
+                if st.get("lease_until") and now_ts() > st["lease_until"]:
+                    return conflict("lease_expired")
             fname = f"{turn_number:03d}_{actor}.md"
             self._atomic(os.path.join(self.sdir(sid), fname),
                          content.rstrip() + "\n")
@@ -184,7 +262,8 @@ class Store:
             st["turns"].append(
                 {"turn": turn_number, "actor": actor, "file": fname,
                  "idempotency_key": idem_key or f"{sid}:{turn_number}:{actor}",
-                 "sha256": sha, "signal": sig, "created_at": now_iso()})
+                 "sha256": sha, "signal": sig, "created_at": now_iso(),
+                 "attempt_id": attempt_id, "lease_epoch": lease_epoch})
             st["current_turn"] = turn_number
             st["lease_until"] = None
             # stop conditions, judged centrally here
@@ -235,7 +314,7 @@ class Store:
                         with open(p, encoding="utf-8") as f:
                             return f.read()
         for name in (f"{n:03d}_gemini.md", f"{n:03d}_claude.md",
-                     f"{n:03d}_claude.md", f"{n:03d}_brief.md"):
+                     f"{n:03d}_brief.md"):
             p = os.path.join(self.sdir(sid), name)
             if os.path.exists(p):
                 with open(p, encoding="utf-8") as f:
@@ -274,6 +353,8 @@ class Store:
                 if st:
                     out.append({"session_id": sid, "status": st["status"],
                                 "current_turn": st["current_turn"],
+                                "next_expected_turn":
+                                    st["next_expected_turn"],
                                 "next_actor": st["next_actor"]})
         return out
 
@@ -289,6 +370,13 @@ class Cfg:
         self.agy_command = args.agy_command
         self.agy_timeout = args.agy_timeout
         self.poll_sec = args.poll_sec
+        self.heartbeat_sec = getattr(args, "heartbeat_sec", 60)
+        self.spool_dir = os.path.expanduser(
+            getattr(args, "spool_dir", "~/gemini-relay-spool"))
+        delays = getattr(args, "post_retry_delays", "30,120") or ""
+        self.retry_delays = [float(x) for x in str(delays).split(",")
+                             if x.strip() != ""]
+        self.retry_jitter = getattr(args, "retry_jitter_sec", 5.0)
 
 
 def load_token(data_dir):
@@ -375,6 +463,8 @@ def make_handler(store, token):
                         "next_actor": st["next_actor"],
                         "is_terminal": st["status"] in TERMINAL,
                         "stop_reason": st["stop_reason"],
+                        "lease_epoch": st.get("lease_epoch"),
+                        "attempt_id": st.get("attempt_id"),
                         "suggested_poll_sec": 10})
                 if len(parts) == 4 and parts[3] == "transcript":
                     return self._send(200, store.transcript(sid) or "",
@@ -417,7 +507,23 @@ def make_handler(store, token):
                     if st is None:
                         return self._send(code, {"error": "cannot claim"})
                     return self._send(200, {"status": st["status"],
-                                            "lease_until": st["lease_until"]})
+                                            "lease_until": st["lease_until"],
+                                            "lease_epoch": st.get(
+                                                "lease_epoch"),
+                                            "attempt_id": st.get(
+                                                "attempt_id")})
+                if action == "heartbeat":
+                    le = body.get("lease_epoch")
+                    st, code, msg = store.extend_lease(
+                        sid, int(le) if le is not None else None,
+                        body.get("attempt_id"))
+                    if st is None:
+                        return self._send(code, {"error": msg})
+                    return self._send(200, {"status": st["status"],
+                                            "lease_until": st["lease_until"],
+                                            "lease_epoch": st.get(
+                                                "lease_epoch"),
+                                            "message": msg})
                 if action == "abort":
                     st, code = store.abort(sid, body.get("reason", "abort"))
                     if st is None:
@@ -427,10 +533,13 @@ def make_handler(store, token):
                     content = body.get("content", "")
                     if not isinstance(content, str) or not content.strip():
                         return self._send(400, {"error": "empty content"})
+                    le = body.get("lease_epoch")
                     st, code, msg = store.post_turn(
                         sid, int(body.get("turn_number", -1)),
                         body.get("actor", ""), content,
-                        body.get("idempotency_key", ""))
+                        body.get("idempotency_key", ""),
+                        lease_epoch=int(le) if le is not None else None,
+                        attempt_id=body.get("attempt_id"))
                     if st is None:
                         return self._send(code, {"error": msg})
                     return self._send(code, {"status": st["status"],
@@ -501,8 +610,59 @@ def extract_text(out):
     return out
 
 
-def run_agy(cfg, transcript, sid):
-    prompt = (
+class LeaseLost(Exception):
+    """Heartbeat returned 409: this attempt no longer owns the lease."""
+
+
+class LeaseHeartbeat(threading.Thread):
+    """Sends lease-extension heartbeats until stopped.
+
+    A 409 response sets lease_lost (the running agy must be terminated
+    and no spool saved). Connection errors and 5xx are logged only;
+    the agy run continues and the next cycle retries.
+    """
+
+    def __init__(self, cfg, sid, lease_epoch, attempt_id):
+        super().__init__(daemon=True)
+        self.cfg = cfg
+        self.sid = sid
+        self.lease_epoch = lease_epoch
+        self.attempt_id = attempt_id
+        self._stop = threading.Event()
+        self.lease_lost = False
+
+    def stop(self):
+        self._stop.set()
+
+    def run(self):
+        interval = max(float(self.cfg.heartbeat_sec), 0.05)
+        while not self._stop.wait(interval):
+            try:
+                code, r = http_json(
+                    self.cfg, "POST",
+                    f"/v1/sessions/{self.sid}/heartbeat",
+                    {"lease_epoch": self.lease_epoch,
+                     "attempt_id": self.attempt_id}, timeout=15)
+            except Exception as e:
+                print(f"[{self.sid}] heartbeat error (continuing): {e}",
+                      flush=True)
+                continue
+            if code == 409:
+                print(f"[{self.sid}] heartbeat 409 {r}: lease lost",
+                      flush=True)
+                self.lease_lost = True
+                return
+            if code >= 500:
+                print(f"[{self.sid}] heartbeat {code} (continuing): {r}",
+                      flush=True)
+                continue
+            if code != 200:
+                print(f"[{self.sid}] heartbeat {code} (continuing): {r}",
+                      flush=True)
+
+
+def build_prompt(transcript):
+    return (
         "以下は AI 同士の指示リレーの履歴です。あなたは Gemini として、"
         "最新の指示に答えてください。\n"
         "・作業は読み取り専用モードで実行されます。ファイルの作成・変更は"
@@ -514,51 +674,427 @@ def run_agy(cfg, transcript, sid):
         "・課題が完了したら、最終行に単独で [DONE] と書いてください。\n"
         "・人間の判断が必要になったら、最終行に単独で [NEED_HUMAN] と"
         "書いてください。\n\n" + transcript)
+
+
+def run_agy(cfg, transcript, sid, heartbeat=None):
+    """Run agy under lease supervision.
+
+    If the heartbeat reports the lease is lost (409), the agy process
+    is terminated and LeaseLost is raised; the caller must not spool.
+    """
     import shlex
-    cmd = cfg.agy_command.replace("{prompt}", shlex.quote(prompt))
-    p = subprocess.run(cmd, shell=True, capture_output=True, text=True,
-                       timeout=cfg.agy_timeout)
+    cmd = cfg.agy_command.replace(
+        "{prompt}", shlex.quote(build_prompt(transcript)))
+    p = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True)
+    started = time.time()
+    try:
+        while p.poll() is None:
+            if heartbeat is not None and heartbeat.lease_lost:
+                p.terminate()
+                try:
+                    p.wait(timeout=5)
+                except Exception:
+                    p.kill()
+                raise LeaseLost("lease lost during agy run")
+            if time.time() - started > cfg.agy_timeout:
+                p.kill()
+                raise RuntimeError(
+                    f"agy timeout after {cfg.agy_timeout}s")
+            time.sleep(0.1)
+        out, err = p.communicate()
+    except LeaseLost:
+        raise
+    except Exception:
+        try:
+            p.kill()
+        except Exception:
+            pass
+        raise
     if p.returncode != 0:
-        raise RuntimeError(f"agy exit {p.returncode}: {p.stderr[-300:]}")
-    text = extract_text(p.stdout)
+        raise RuntimeError(f"agy exit {p.returncode}: {(err or '')[-300:]}")
+    text = extract_text(out or "")
     if not text.strip():
         raise RuntimeError("agy produced empty output")
     return text
 
 
+# -- spool ------------------------------------------------------------
+def _spool_name(sid, turn, attempt_id):
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", str(attempt_id or "noattempt"))
+    return f"{sid}_turn{turn}_{safe}.json"
+
+
+def spool_save(cfg, sid, turn, attempt_id, lease_epoch, idem_key, content):
+    os.makedirs(cfg.spool_dir, exist_ok=True)
+    obj = {"session_id": sid, "turn_number": turn, "actor": "gemini",
+           "attempt_id": attempt_id, "lease_epoch": lease_epoch,
+           "idempotency_key": idem_key, "content": content,
+           "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+           "saved_at": now_iso()}
+    path = os.path.join(cfg.spool_dir, _spool_name(sid, turn, attempt_id))
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(obj, ensure_ascii=False))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    return path
+
+
+def _spool_archive(cfg, path, subdir):
+    dest_dir = os.path.join(cfg.spool_dir, subdir)
+    os.makedirs(dest_dir, exist_ok=True)
+    dest = os.path.join(dest_dir, os.path.basename(path))
+    if os.path.exists(path):
+        os.replace(path, dest)
+    return dest
+
+
+def _spool_error(cfg, obj, message):
+    os.makedirs(cfg.spool_dir, exist_ok=True)
+    rec = {"at": now_iso(), "session_id": obj.get("session_id"),
+           "turn_number": obj.get("turn_number"),
+           "attempt_id": obj.get("attempt_id"),
+           "idempotency_key": obj.get("idempotency_key"),
+           "error": str(message)[:500]}
+    with open(os.path.join(cfg.spool_dir, "spool-errors.jsonl"),
+              "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def deliver_spool(cfg, path, obj, lease_epoch, attempt_id, stats,
+                  heartbeat=None):
+    """Post a spooled result with bounded retries. Returns outcome:
+    'ok' (200/202 incl. duplicate-ok), 'conflict' (terminal 409,
+    spool retired to failed/), 'fatal' (400/401/403/404, spool
+    retired to failed/), 'exhausted' (retry budget used up; the
+    spool file and an error record are left in place, no abort).
+    The heartbeat (if given) keeps running until this returns.
+    """
+    sid = obj["session_id"]
+    payload = {"turn_number": obj["turn_number"], "actor": "gemini",
+               "content": obj["content"],
+               "idempotency_key": obj["idempotency_key"],
+               "lease_epoch": lease_epoch, "attempt_id": attempt_id}
+    delays = list(cfg.retry_delays)
+    attempt = 0
+    while True:
+        attempt += 1
+        if heartbeat is not None and heartbeat.lease_lost:
+            _spool_archive(cfg, path, "sent")
+            return "conflict"
+        try:
+            code, r = http_json(cfg, "POST",
+                                f"/v1/sessions/{sid}/turns", payload)
+            err = None
+        except Exception as e:
+            code, r, err = None, {}, e
+        if code in (200, 202):
+            _spool_archive(cfg, path, "sent")
+            print(f"[{sid}] posted turn {obj['turn_number']}: {code} {r} "
+                  f"(post_attempt={attempt})", flush=True)
+            return "ok"
+        if code == 409:
+            # A definitive 409 is terminal for this spool: retire it
+            # to failed/ (with an error record) so a later worker
+            # startup never re-claims/reposts it. Note the serve side
+            # checks duplicates before state, so an already-accepted
+            # turn still returns 200 duplicate-ok above, not 409.
+            stats["post_conflicts"] += 1
+            _spool_error(cfg, obj, f"post 409: {r}")
+            _spool_archive(cfg, path, "failed")
+            print(f"[{sid}] post turn {obj['turn_number']}: 409 {r} "
+                  f"(terminal, retired to failed/)", flush=True)
+            return "conflict"
+        if code in (400, 401, 403, 404):
+            _spool_error(cfg, obj, f"post {code}: {r}")
+            _spool_archive(cfg, path, "failed")
+            print(f"[{sid}] post turn {obj['turn_number']}: {code} {r} "
+                  f"(fatal, not retried)", flush=True)
+            return "fatal"
+        # retryable: connection error / response loss / 5xx
+        reason = err if err is not None else f"http {code}: {r}"
+        if attempt > len(delays):
+            _spool_error(cfg, obj,
+                         f"post retries exhausted: {reason}")
+            print(f"[{sid}] post turn {obj['turn_number']}: retries "
+                  f"exhausted ({reason}); spool kept for human review",
+                  flush=True)
+            return "exhausted"
+        delay = delays[attempt - 1] + random.uniform(
+            0, max(float(cfg.retry_jitter), 0.0))
+        stats["post_retries"] += 1
+        print(f"[{sid}] post turn {obj['turn_number']} failed "
+              f"({reason}); resend {attempt} after {delay:.1f}s "
+              f"(same idempotency_key, no CLI rerun)", flush=True)
+        # heartbeat thread keeps the lease alive during this wait
+        end = time.time() + delay
+        while time.time() < end:
+            if heartbeat is not None and heartbeat.lease_lost:
+                _spool_archive(cfg, path, "sent")
+                return "conflict"
+            time.sleep(min(0.5, max(end - time.time(), 0)))
+
+
+def rescan_spools(cfg, stats):
+    """At worker startup, deliver leftover spools before any new
+    polling/claim. Never re-runs the CLI for a spooled result."""
+    if not os.path.isdir(cfg.spool_dir):
+        return
+    entries = []
+    for name in sorted(os.listdir(cfg.spool_dir)):
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(cfg.spool_dir, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                obj = json.load(f)
+        except Exception as e:
+            print(f"spool rescan: unreadable {name}: {e}", flush=True)
+            continue
+        entries.append((path, obj))
+    # Safety condition 2: if several spools exist for the same
+    # (session_id, turn_number), only the newest one (highest
+    # lease_epoch, then latest saved_at/mtime) is a delivery
+    # candidate; older ones are retired to failed/ so a stale
+    # result can never be posted after a newer one.
+    groups = {}
+    for path, obj in entries:
+        key = (obj.get("session_id", ""), obj.get("turn_number"))
+        groups.setdefault(key, []).append((path, obj))
+
+    def _rank(item):
+        p, o = item
+        ep = o.get("lease_epoch")
+        return (ep if isinstance(ep, int) else -1,
+                o.get("saved_at") or "",
+                os.path.getmtime(p))
+
+    targets = []
+    for key in sorted(groups, key=lambda k: str(k)):
+        items = sorted(groups[key], key=_rank)
+        keep_path, keep_obj = items[-1]
+        for p, o in items[:-1]:
+            _spool_error(cfg, o,
+                         "superseded by a newer spool for the same turn")
+            _spool_archive(cfg, p, "failed")
+            print(f"spool rescan: superseded spool retired: "
+                  f"{os.path.basename(p)}", flush=True)
+        targets.append((keep_path, keep_obj))
+    for path, obj in targets:
+        sid = obj.get("session_id", "")
+        print(f"spool rescan: delivering {os.path.basename(path)}",
+              flush=True)
+        lease_epoch = obj.get("lease_epoch")
+        attempt_id = obj.get("attempt_id")
+        try:
+            code, st = http_json(cfg, "GET",
+                                 f"/v1/sessions/{sid}/status")
+        except Exception as e:
+            # Connection errors are retryable: keep the spool for
+            # the next startup.
+            print(f"spool rescan: status failed for {sid}: {e}",
+                  flush=True)
+            continue
+        if code != 200:
+            if code in (400, 401, 403, 404, 409):
+                # Safety condition 3: a definitive 4xx retires the
+                # spool so it is not retried on every startup.
+                _spool_error(cfg, obj, f"status check {code}")
+                _spool_archive(cfg, path, "failed")
+                print(f"spool rescan: status {code} for {sid}; "
+                      f"spool retired to failed/", flush=True)
+            else:
+                print(f"spool rescan: status {code} for {sid}",
+                      flush=True)
+            continue
+        status = st.get("status")
+        if status in TERMINAL:
+            _spool_archive(cfg, path, "sent")
+            print(f"spool rescan: {sid} already terminal ({status})",
+                  flush=True)
+            continue
+        if status == "WAITING_GEMINI":
+            # Safety condition 1: re-claim only when the session is
+            # still waiting for exactly this spool's turn. If the
+            # session has already advanced past it, claiming would
+            # grab the lease of the session's current turn and lock
+            # it for a full lease period; instead, confirm the spool
+            # without a claim (post_turn checks duplicates before
+            # state, so an accepted turn returns duplicate-ok, and a
+            # definitive 4xx retires the spool inside deliver_spool).
+            if st.get("next_expected_turn") != obj.get("turn_number"):
+                print(f"spool rescan: {sid} already at turn "
+                      f"{st.get('next_expected_turn')}; confirming "
+                      f"spool turn {obj.get('turn_number')} without "
+                      f"claim", flush=True)
+                deliver_spool(cfg, path, obj, lease_epoch, attempt_id,
+                              stats)
+                continue
+            code, r = http_json(cfg, "POST",
+                                f"/v1/sessions/{sid}/claim",
+                                {"lease_sec": cfg.lease_sec})
+            if code == 200:
+                lease_epoch = r.get("lease_epoch")
+                attempt_id = r.get("attempt_id")
+                print(f"spool rescan: re-claimed {sid} "
+                      f"epoch={lease_epoch} attempt={attempt_id}",
+                      flush=True)
+            else:
+                # Keep the spool for the next startup rather than
+                # posting it under a stale epoch.
+                print(f"spool rescan: re-claim {code} for {sid}; "
+                      f"spool kept", flush=True)
+                continue
+        # RUNNING_GEMINI (this spool's own claim is still within its
+        # lease: the status read above reaps expired leases, so the
+        # stored epoch is still current) or WAITING_CLAUDE (the turn
+        # was most likely accepted already; the post confirms it via
+        # duplicate-ok): deliver with the stored epoch, no new claim.
+        deliver_spool(cfg, path, obj, lease_epoch, attempt_id, stats)
+
+
+def _pending_spools(cfg):
+    """Unsent spools in the spool root, as a set of
+    (session_id, turn_number). Files under sent/ and failed/ are
+    already retired and do not count."""
+    out = set()
+    if not os.path.isdir(cfg.spool_dir):
+        return out
+    for name in os.listdir(cfg.spool_dir):
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(cfg.spool_dir, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                obj = json.load(f)
+        except Exception:
+            continue
+        sid = obj.get("session_id")
+        turn = obj.get("turn_number")
+        if sid and isinstance(turn, int):
+            out.add((sid, turn))
+    return out
+
+
 def worker_loop(cfg):
     print(f"worker polling {cfg.base}", flush=True)
+    stats = {"cli_runs": 0, "post_retries": 0, "post_conflicts": 0}
+    # (session_id, turn) pairs whose poll-skip has already been
+    # logged in this process; the skip notice is emitted only the
+    # first time per pair (reset on worker restart).
+    skip_notified = set()
+    try:
+        rescan_spools(cfg, stats)
+    except Exception as e:
+        print(f"spool rescan error: {e}", flush=True)
     while True:
         try:
             code, sessions = http_json(cfg, "GET", "/v1/sessions")
             if code == 200 and isinstance(sessions, list):
+                pending = _pending_spools(cfg)
+                pending_sids = {sid for sid, _ in pending}
                 for s in sessions:
                     if s.get("status") != "WAITING_GEMINI":
                         continue
                     sid = s["session_id"]
+                    # Poll exclusion (final Phase 1 decision): a
+                    # turn whose delivery exhausted its retries and
+                    # left an unsent spool is NOT claimed again by
+                    # polling -- re-running the CLI would loop the
+                    # same failure and burn quota; recovery is the
+                    # startup spool rescan (or human review). The
+                    # unit is (session_id, next_expected_turn): if
+                    # the session has meanwhile advanced past the
+                    # spooled turn, the new turn is claimed normally.
+                    nxt = s.get("next_expected_turn")
+                    if nxt is None and sid in pending_sids:
+                        # Older serve without next_expected_turn in
+                        # the list: confirm via status, but only for
+                        # sessions that actually hold a spool, so no
+                        # extra requests are made otherwise.
+                        try:
+                            c2, st2 = http_json(
+                                cfg, "GET",
+                                f"/v1/sessions/{sid}/status")
+                            if c2 == 200:
+                                nxt = st2.get("next_expected_turn")
+                        except Exception:
+                            nxt = None
+                    if nxt is not None and (sid, nxt) in pending:
+                        if (sid, nxt) not in skip_notified:
+                            skip_notified.add((sid, nxt))
+                            print(f"[{sid}] poll skip: unsent spool "
+                                  f"for turn {nxt}; not claiming "
+                                  f"(startup rescan / human review "
+                                  f"will handle it)", flush=True)
+                        continue
                     code, r = http_json(cfg, "POST",
                                         f"/v1/sessions/{sid}/claim",
                                         {"lease_sec": cfg.lease_sec})
                     if code != 200:
                         continue
-                    print(f"[{sid}] claimed turn "
-                          f"{s['current_turn'] + 1}", flush=True)
+                    lease_epoch = r.get("lease_epoch")
+                    attempt_id = r.get("attempt_id")
+                    n = s["current_turn"] + 1
+                    print(f"[{sid}] claimed turn {n} "
+                          f"epoch={lease_epoch} attempt={attempt_id}",
+                          flush=True)
+                    hb = LeaseHeartbeat(cfg, sid, lease_epoch, attempt_id)
+                    hb.start()
                     try:
                         transcript = http_text(
                             cfg, f"/v1/sessions/{sid}/transcript")
-                        text = run_agy(cfg, transcript, sid)
-                        n = s["current_turn"] + 1
-                        code, r = http_json(
-                            cfg, "POST", f"/v1/sessions/{sid}/turns",
-                            {"turn_number": n, "actor": "gemini",
-                             "content": text,
-                             "idempotency_key": f"{sid}:{n}:gemini"})
-                        print(f"[{sid}] posted turn {n}: {code} {r}",
-                              flush=True)
+                        stats["cli_runs"] += 1
+                        text = run_agy(cfg, transcript, sid, heartbeat=hb)
+                    except LeaseLost:
+                        hb.stop()
+                        print(f"[{sid}] lease lost; agy terminated, "
+                              f"spool skipped", flush=True)
+                        continue
                     except Exception as e:
-                        print(f"[{sid}] worker error: {e}", flush=True)
-                        http_json(cfg, "POST", f"/v1/sessions/{sid}/abort",
-                                  {"reason": f"agy_failed: {e}"[:200]})
+                        hb.stop()
+                        # Only a genuine CLI failure may abort.
+                        print(f"[{sid}] agy error: {e}", flush=True)
+                        try:
+                            http_json(cfg, "POST",
+                                      f"/v1/sessions/{sid}/abort",
+                                      {"reason": f"agy_failed: {e}"[:200]})
+                        except Exception as e2:
+                            print(f"[{sid}] abort failed: {e2}",
+                                  flush=True)
+                        continue
+                    if hb.lease_lost:
+                        hb.stop()
+                        print(f"[{sid}] lease lost after agy; "
+                              f"spool skipped", flush=True)
+                        continue
+                    idem = f"{sid}:{n}:gemini"
+                    path = spool_save(cfg, sid, n, attempt_id,
+                                      lease_epoch, idem, text)
+                    print(f"[{sid}] spooled turn {n} -> "
+                          f"{os.path.basename(path)}", flush=True)
+                    obj = {"session_id": sid, "turn_number": n,
+                           "attempt_id": attempt_id,
+                           "idempotency_key": idem, "content": text}
+                    try:
+                        outcome = deliver_spool(cfg, path, obj,
+                                                lease_epoch, attempt_id,
+                                                stats, heartbeat=hb)
+                    finally:
+                        # The heartbeat thread must stop on every
+                        # delivery outcome (ok / conflict / fatal /
+                        # exhausted) and even if delivery raises.
+                        hb.stop()
+                    print(f"[{sid}] turn {n} delivery: {outcome} "
+                          f"(cli_runs={stats['cli_runs']} "
+                          f"post_retries={stats['post_retries']})",
+                          flush=True)
         except Exception as e:
             print(f"worker poll error: {e}", flush=True)
         time.sleep(cfg.poll_sec)
@@ -575,6 +1111,13 @@ def main():
     ap.add_argument("--lease-sec", type=int, default=600)
     ap.add_argument("--agy-timeout", type=int, default=900)
     ap.add_argument("--poll-sec", type=int, default=5)
+    ap.add_argument("--heartbeat-sec", type=float, default=60)
+    ap.add_argument("--spool-dir",
+                    default=os.path.expanduser("~/gemini-relay-spool"))
+    ap.add_argument("--post-retry-delays", default="30,120",
+                    help="comma-separated seconds between post retries "
+                         "(retries after the first attempt)")
+    ap.add_argument("--retry-jitter-sec", type=float, default=5.0)
     ap.add_argument("--agy-command", default=(
         "agy -p {prompt} --mode plan --sandbox "
         "--settings " + os.path.expanduser(
