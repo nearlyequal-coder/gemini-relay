@@ -57,6 +57,47 @@ class Store:
         os.makedirs(self.root, exist_ok=True)
         self.cond = threading.Condition()
         self.locks = {}
+        # Phase 7: worker liveness. Serve records the last contact
+        # from any request carrying the worker role header; session
+        # creation and re-submission are refused while no worker has
+        # been seen within worker_alive_sec (0 disables the gate).
+        # The timestamp is persisted (throttled) so a serve restart
+        # does not manufacture a false "never seen" state for long.
+        self.worker_alive_sec = 0.0
+        self._worker_seen_path = os.path.join(data_dir,
+                                              "worker_status.json")
+        self.worker_last_seen = None
+        self._worker_seen_written = 0.0
+        try:
+            if os.path.exists(self._worker_seen_path):
+                with open(self._worker_seen_path,
+                          encoding="utf-8") as f:
+                    self.worker_last_seen = float(
+                        json.load(f)["last_seen"])
+        except Exception:
+            self.worker_last_seen = None
+
+    # -- worker liveness (Phase 7) --------------------------------------
+    def note_worker_contact(self):
+        t = now_ts()
+        self.worker_last_seen = t
+        if t - self._worker_seen_written >= 5:
+            self._worker_seen_written = t
+            try:
+                self._atomic(self._worker_seen_path,
+                             json.dumps({"last_seen": t}) + "\n")
+            except Exception:
+                pass
+
+    def worker_status(self):
+        """(alive, age_sec, last_seen_ts) under the configured
+        threshold. alive is None when the gate is disabled."""
+        last = self.worker_last_seen
+        age = None if last is None else max(now_ts() - last, 0.0)
+        if not self.worker_alive_sec:
+            return None, age, last
+        return (age is not None and age <= self.worker_alive_sec), \
+            age, last
 
     def _lock(self, sid):
         with self.cond:
@@ -106,6 +147,8 @@ class Store:
                   "lease_until": None, "stop_reason": None,
                   "model": model, "failure_class": None,
                   "lease_epoch": 0, "attempt_id": None, "lease_sec": None,
+                  "claimed_at": None, "last_heartbeat_at": None,
+                  "failure_history": [], "diagnostic_attempt": False,
                   "created_at": now_iso(),
                   "expires_at": datetime.fromtimestamp(
                       now_ts() + ttl_sec, JST).isoformat(timespec="seconds"),
@@ -123,13 +166,90 @@ class Store:
             self._reap(sid, st)
             return st
 
+    # Phase 7: an attempt that held the lease for at least this
+    # long before its heartbeats stopped counts as a worker that
+    # vanished mid-run (WORKER_UNREACHABLE); a shorter attempt is
+    # an early exit (EARLY_EXIT). The worker heartbeat interval is
+    # 60s, so 180s leaves room for two missed heartbeats.
+    EARLY_EXIT_SEC = 180
+
+    def _record_failure(self, st, failure_class, source, summary):
+        """Append one failure record to the session history.
+        Caller holds the session lock."""
+        hist = st.setdefault("failure_history", [])
+        hist.append({
+            "attempt_id": st.get("attempt_id"),
+            "lease_epoch": st.get("lease_epoch"),
+            "claimed_at": st.get("claimed_at"),
+            "last_heartbeat_at": st.get("last_heartbeat_at"),
+            "ended_at": now_iso(),
+            "failure_class": failure_class,
+            "source": source,
+            "summary": (summary or "")[:200]})
+        return hist
+
+    def _should_halt(self, st):
+        """Phase 7 halt rule, evaluated on failure_history: a
+        diagnostic attempt (granted by an explicit resume) halts on
+        any further failure; otherwise two consecutive failures of
+        the same class, or three lease-expiry failures in total,
+        halt the session for diagnosis."""
+        hist = st.get("failure_history") or []
+        fails = [h for h in hist if h.get("failure_class")]
+        if not fails:
+            return False
+        if st.get("diagnostic_attempt"):
+            return True
+        # Consecutive same-class run at the tail of the history;
+        # a resume event closes the previous run.
+        consec = 0
+        last_class = fails[-1].get("failure_class")
+        for h in reversed(hist):
+            if h.get("event") == "resumed":
+                break
+            if not h.get("failure_class"):
+                continue
+            if h.get("failure_class") == last_class:
+                consec += 1
+            else:
+                break
+        if consec >= 2:
+            return True
+        expiry_fails = sum(1 for h in fails
+                           if h.get("source") == "lease_expiry")
+        return expiry_fails >= 3
+
     def _reap(self, sid, st):
         """Lease expiry + absolute TTL. Caller holds the session lock."""
         changed = False
         if st["status"] == "RUNNING_GEMINI" and st.get("lease_until"):
             if now_ts() > st["lease_until"]:
-                st["status"] = "WAITING_GEMINI"
+                # Phase 7: a lease that expires with no turn posted
+                # is a failed attempt, not a silent reset. Classify
+                # it from the attempt's observed lifetime and record
+                # it; repeated failures halt the session instead of
+                # re-leasing forever.
+                claimed = st.get("claimed_at")
+                last_hb = st.get("last_heartbeat_at")
+                base = last_hb if last_hb is not None else claimed
+                duration = (base - claimed) if (
+                    base is not None and claimed is not None) else 0
+                fclass = ("EARLY_EXIT" if duration < self.EARLY_EXIT_SEC
+                          else "WORKER_UNREACHABLE")
+                self._record_failure(
+                    st, fclass, "lease_expiry",
+                    f"lease expired with no turn posted "
+                    f"(attempt lifetime {int(duration)}s)")
                 st["lease_until"] = None
+                if self._should_halt(st):
+                    st["status"] = "HALTED_FOR_DIAGNOSIS"
+                    st["stop_reason"] = (
+                        f"halted after repeated {fclass} failures; "
+                        f"explicit resume required")
+                    st["next_actor"] = None
+                    self._summary(sid, st)
+                else:
+                    st["status"] = "WAITING_GEMINI"
                 changed = True
         if st["status"] not in TERMINAL:
             exp = datetime.fromisoformat(st["expires_at"]).timestamp()
@@ -169,6 +289,10 @@ class Store:
             st["lease_sec"] = lease_sec
             st["status"] = "RUNNING_GEMINI"
             st["lease_until"] = now_ts() + lease_sec
+            # Phase 7: a fresh attempt never inherits the previous
+            # attempt's heartbeat timestamp.
+            st["claimed_at"] = now_ts()
+            st["last_heartbeat_at"] = None
             self._touch(sid, st)
             return st, 200
 
@@ -202,6 +326,7 @@ class Store:
                           f"current_attempt={st.get('attempt_id')}")
             width = min(int(st.get("lease_sec") or 600), 600)
             st["lease_until"] = now_ts() + width
+            st["last_heartbeat_at"] = now_ts()
             self._touch(sid, st)
             return st, 200, "extended"
 
@@ -271,6 +396,36 @@ class Store:
                     return conflict("stale_lease_epoch")
                 if st.get("lease_until") and now_ts() > st["lease_until"]:
                     return conflict("lease_expired")
+            # Phase 7: judge the stop condition before mutating, so
+            # the worker-liveness gate below can refuse a Muse
+            # turn that would hand the session back to a dead
+            # worker (the same gate as session creation).
+            sig_pre = self._signal(content)
+            prev_pre = [t for t in st["turns"] if t["actor"] == actor]
+            stop_pre = None
+            if sig_pre == "DONE":
+                stop_pre = ("COMPLETED", "done_tag")
+            elif sig_pre == "NEED_HUMAN":
+                stop_pre = ("NEED_HUMAN", "need_human_tag")
+            elif turn_number >= st["max_turns"]:
+                stop_pre = ("LIMIT_REACHED", "max_turns")
+            elif prev_pre and len(content) > 50:
+                ptxt = self.read_turn(sid, prev_pre[-1]["turn"]) or ""
+                if difflib.SequenceMatcher(
+                        None, ptxt, content).ratio() >= 0.90:
+                    stop_pre = ("STAGNATED", "similarity>=0.90")
+            if actor == "Muse" and stop_pre is None:
+                alive, age, _last = self.worker_status()
+                if alive is False:
+                    self._log(
+                        f"RELAY sid={sid} result=503 "
+                        f"reason=worker_unreachable turn={turn_number} "
+                        f"actor={actor} worker_age_sec="
+                        f"{None if age is None else int(age)}")
+                    return None, 503, (
+                        "WORKER_UNREACHABLE: no worker contact within "
+                        f"{int(self.worker_alive_sec)}s; turn not "
+                        "posted, retry after the worker is back")
             fname = f"{turn_number:03d}_{actor}.md"
             self._atomic(os.path.join(self.sdir(sid), fname),
                          content.rstrip() + "\n")
@@ -283,19 +438,12 @@ class Store:
                  "model": model})
             st["current_turn"] = turn_number
             st["lease_until"] = None
-            # stop conditions, judged centrally here
-            prev = [t for t in st["turns"][:-1] if t["actor"] == actor]
-            stop = None
-            if sig == "DONE":
-                stop = ("COMPLETED", "done_tag")
-            elif sig == "NEED_HUMAN":
-                stop = ("NEED_HUMAN", "need_human_tag")
-            elif turn_number >= st["max_turns"]:
-                stop = ("LIMIT_REACHED", "max_turns")
-            elif prev and len(content) > 50:
-                ptxt = self.read_turn(sid, prev[-1]["turn"]) or ""
-                if difflib.SequenceMatcher(None, ptxt, content).ratio() >= 0.90:
-                    stop = ("STAGNATED", "similarity>=0.90")
+            # Phase 7: an accepted turn consumes the diagnostic
+            # attempt granted by a resume.
+            st["diagnostic_attempt"] = False
+            # stop conditions, judged centrally (computed above,
+            # before the liveness gate)
+            stop = stop_pre
             if stop:
                 st["status"], st["stop_reason"] = stop
                 st["next_actor"] = None
@@ -308,11 +456,26 @@ class Store:
             self._touch(sid, st)
             return st, 202, "accepted"
 
-    def abort(self, sid, reason, status=None, failure_class=None):
+    def abort(self, sid, reason, status=None, failure_class=None,
+              lease_epoch=None, attempt_id=None):
         with self._lock(sid):
             st = self._read_state(sid)
             if st is None:
                 return None, 404
+            # Phase 7: a caller that names its lease (the current
+            # worker does) is fenced against the live attempt: a
+            # late abort from an already-replaced attempt must not
+            # kill the session its successor is running. Callers
+            # that name no lease keep the historical behaviour.
+            if (st["status"] == "RUNNING_GEMINI"
+                    and lease_epoch is not None
+                    and int(lease_epoch) != int(st.get("lease_epoch")
+                                                or 0)):
+                self._log(f"RELAY sid={sid} result=409 "
+                          f"reason=stale_lease_epoch action=abort "
+                          f"epoch={lease_epoch} "
+                          f"attempt={attempt_id}")
+                return None, 409
             if st["status"] not in TERMINAL:
                 # Phase 6: the caller may route the stop to a
                 # specific terminal status (ABORTED for
@@ -325,9 +488,55 @@ class Store:
                 if failure_class is not None:
                     st["failure_class"] = failure_class
                 st["next_actor"] = None
+                # Phase 7: an abort that ends a claimed attempt is
+                # recorded in the same failure history as a lease
+                # expiry, so the status output shows every failure
+                # in one schema.
+                if st.get("lease_epoch"):
+                    derived = failure_class
+                    if derived is None:
+                        r = reason or ""
+                        if "timeout" in r:
+                            derived = "TIMEOUT"
+                        elif r.startswith("agy_failed"):
+                            derived = "EXECUTION_ERROR"
+                        else:
+                            derived = "ABORTED"
+                    self._record_failure(st, derived, "abort",
+                                         reason or "abort")
                 self._summary(sid, st)
                 self._touch(sid, st)
             return st, 200
+
+    def resume(self, sid, reason):
+        """Phase 7: explicit resume from HALTED_FOR_DIAGNOSIS.
+
+        Requires a live worker (same gate as creation). The failure
+        history is kept; a resume event is appended, and exactly one
+        diagnostic attempt is granted: any further failure halts
+        the session again (see _should_halt)."""
+        with self._lock(sid):
+            st = self._read_state(sid)
+            if st is None:
+                return None, 404, "no session"
+            self._reap(sid, st)
+            if st["status"] != "HALTED_FOR_DIAGNOSIS":
+                return None, 409, "not halted"
+            alive, age, _last = self.worker_status()
+            if alive is False:
+                return None, 503, (
+                    "WORKER_UNREACHABLE: no worker contact within "
+                    f"{int(self.worker_alive_sec)}s; resume refused")
+            hist = st.setdefault("failure_history", [])
+            hist.append({"event": "resumed", "at": now_iso(),
+                         "reason": (reason or "")[:200]})
+            st["status"] = "WAITING_GEMINI"
+            st["stop_reason"] = None
+            st["next_actor"] = "gemini"
+            st["lease_until"] = None
+            st["diagnostic_attempt"] = True
+            self._touch(sid, st)
+            return st, 200, "resumed"
 
     def read_turn(self, sid, n):
         st = self._read_state(sid)
@@ -364,7 +573,18 @@ class Store:
                  f"- 状態: {st['status']}（理由: {st.get('stop_reason')}）",
                  f"- モデル: {st.get('model') or 'default'}",
                  f"- ターン数: {st['current_turn']} / 上限 {st['max_turns']}",
+                 f"- 試行回数: {st.get('lease_epoch') or 0}",
                  f"- 開始: {st['created_at']}", ""]
+        hist = [h for h in (st.get("failure_history") or [])
+                if h.get("failure_class")]
+        if hist:
+            lines += ["## 失敗履歴", ""]
+            for h in hist:
+                lines.append(
+                    f"- {h.get('ended_at')}: {h.get('failure_class')}"
+                    f"（{h.get('source')}、試行 {h.get('attempt_id')}）"
+                    f" {h.get('summary') or ''}")
+            lines.append("")
         for t in st["turns"]:
             body = (self.read_turn(sid, t["turn"]) or "").strip()
             lines += [f"## ターン{t['turn']}（{t['actor']}）", "", body, ""]
@@ -395,6 +615,8 @@ class Cfg:
         self.base = args.base.rstrip("/")
         self.lease_sec = args.lease_sec
         self.agy_command = args.agy_command
+        self.worker_alive_sec = float(getattr(
+            args, "worker_alive_sec", 90))
         self.agy_models_command = getattr(
             args, "agy_models_command", "agy models")
         self.model_cache_ttl = float(getattr(
@@ -442,6 +664,14 @@ def make_handler(store, token):
             return h.startswith("Bearer ") and hmac.compare_digest(
                 h[7:], token)
 
+        def _note_role(self):
+            # Phase 7: only requests explicitly carrying the worker
+            # role header count as worker contact. The worker sends
+            # it on every call (poll, claim, heartbeat, post); the
+            # Muse side never sends it.
+            if self.headers.get("X-Relay-Role") == "worker":
+                store.note_worker_contact()
+
         def _send(self, code, body, ctype="application/json"):
             if isinstance(body, (dict, list)):
                 body = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -469,9 +699,18 @@ def make_handler(store, token):
         def do_GET(self):
             if not self._auth():
                 return self._send(401, {"error": "unauthorized"})
+            self._note_role()
             parts = self._parts()
             if parts == ["v1", "health"]:
-                return self._send(200, {"ok": True, "at": now_iso()})
+                alive, age, last = store.worker_status()
+                return self._send(200, {
+                    "ok": True, "at": now_iso(),
+                    "worker_last_seen_at": (
+                        None if last is None else datetime.fromtimestamp(
+                            last, JST).isoformat(timespec="seconds")),
+                    "worker_age_sec": (
+                        None if age is None else round(age, 1)),
+                    "worker_alive": alive})
             if parts == ["v1", "sessions"]:
                 return self._send(200, store.list_sessions())
             if len(parts) >= 3 and parts[:2] == ["v1", "sessions"]:
@@ -490,6 +729,8 @@ def make_handler(store, token):
                         with store.cond:
                             store.cond.wait(timeout=wait)
                         st = store.get(sid) or st
+                    hist = st.get("failure_history") or []
+                    fails = [h for h in hist if h.get("failure_class")]
                     return self._send(200, {
                         "session_id": sid, "status": st["status"],
                         "current_turn": st["current_turn"],
@@ -502,6 +743,14 @@ def make_handler(store, token):
                         "failure_class": st.get("failure_class"),
                         "lease_epoch": st.get("lease_epoch"),
                         "attempt_id": st.get("attempt_id"),
+                        "attempt_count": st.get("lease_epoch") or 0,
+                        "failure_history": hist,
+                        "last_failure_class": (
+                            fails[-1]["failure_class"] if fails
+                            else None),
+                        "last_failure_summary": (
+                            fails[-1].get("summary") if fails
+                            else None),
                         "suggested_poll_sec": 10})
                 if len(parts) == 4 and parts[3] == "transcript":
                     return self._send(200, store.transcript(sid) or "",
@@ -520,11 +769,24 @@ def make_handler(store, token):
         def do_POST(self):
             if not self._auth():
                 return self._send(401, {"error": "unauthorized"})
+            self._note_role()
             parts = self._parts()
             body, err = self._json_body()
             if err:
                 return self._send(400, {"error": err})
             if parts == ["v1", "sessions"]:
+                # Phase 7: never accept work for a dead worker.
+                alive, age, last = store.worker_status()
+                if alive is False:
+                    return self._send(503, {
+                        "error": "WORKER_UNREACHABLE",
+                        "worker_last_seen_at": (
+                            None if last is None else
+                            datetime.fromtimestamp(
+                                last, JST).isoformat(
+                                    timespec="seconds")),
+                        "worker_age_sec": (
+                            None if age is None else round(age, 1))})
                 sid = body.get("session_id", "")
                 brief = body.get("brief", "")
                 if not brief.strip():
@@ -579,13 +841,23 @@ def make_handler(store, token):
                                                 "lease_epoch"),
                                             "message": msg})
                 if action == "abort":
+                    le = body.get("lease_epoch")
                     st, code = store.abort(
                         sid, body.get("reason", "abort"),
                         status=body.get("status"),
-                        failure_class=body.get("failure_class"))
+                        failure_class=body.get("failure_class"),
+                        lease_epoch=int(le) if le is not None else None,
+                        attempt_id=body.get("attempt_id"))
                     if st is None:
                         return self._send(code, {"error": "no session"})
                     return self._send(200, {"status": st["status"]})
+                if action == "resume":
+                    st, code, msg = store.resume(
+                        sid, body.get("reason", ""))
+                    if st is None:
+                        return self._send(code, {"error": msg})
+                    return self._send(200, {"status": st["status"],
+                                            "message": msg})
                 if action == "turns":
                     content = body.get("content", "")
                     if not isinstance(content, str) or not content.strip():
@@ -609,6 +881,7 @@ def make_handler(store, token):
 
 def serve(cfg, token):
     store = Store(cfg.data)
+    store.worker_alive_sec = float(getattr(cfg, "worker_alive_sec", 90))
     httpd = ThreadingHTTPServer((cfg.host, cfg.port), make_handler(store, token))
     print(f"serve on http://{cfg.host}:{cfg.port} data={cfg.data}",
           flush=True)
@@ -619,7 +892,11 @@ def serve(cfg, token):
 def http_json(cfg, method, path, payload=None, timeout=40):
     url = cfg.base + path
     data = None
-    headers = {"Authorization": "Bearer " + os.environ["RELAY_TOKEN"]}
+    # Phase 7: every worker-side request carries the worker role
+    # header; serve uses it (and only it) as worker-liveness
+    # contact. These helpers are used by the worker side only.
+    headers = {"Authorization": "Bearer " + os.environ["RELAY_TOKEN"],
+               "X-Relay-Role": "worker"}
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -640,6 +917,7 @@ def http_json(cfg, method, path, payload=None, timeout=40):
 def http_text(cfg, path, timeout=40):
     req = urllib.request.Request(cfg.base + path, headers={
         "Authorization": "Bearer " + os.environ["RELAY_TOKEN"],
+        "X-Relay-Role": "worker",
         "Accept": "text/markdown"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8")
@@ -1396,7 +1674,15 @@ def worker_loop(cfg):
                         hb.stop()
                         # Only a genuine CLI failure may abort.
                         print(f"[{sid}] agy error: {e}", flush=True)
-                        payload = {"reason": f"agy_failed: {e}"[:200]}
+                        # Phase 7: name the lease on the abort so a
+                        # stale attempt cannot kill its successor's
+                        # session, and classify the agy timeout.
+                        payload = {"reason": f"agy_failed: {e}"[:200],
+                                   "lease_epoch": lease_epoch,
+                                   "attempt_id": attempt_id}
+                        if (isinstance(e, RuntimeError)
+                                and "agy timeout" in str(e)):
+                            payload["failure_class"] = "TIMEOUT"
                         if isinstance(e, AgyFailure):
                             # Log the evidence (exit code + output
                             # tails) so that unmeasured failure
@@ -1421,13 +1707,17 @@ def worker_loop(cfg):
                                     "reason":
                                         f"invalid_model: {e}"[:200],
                                     "status": "ABORTED",
-                                    "failure_class": "invalid_model"}
+                                    "failure_class": "invalid_model",
+                                    "lease_epoch": lease_epoch,
+                                    "attempt_id": attempt_id}
                             elif fclass == "model_unavailable":
                                 payload = {
                                     "reason":
                                         f"model_unavailable: {e}"[:200],
                                     "status": "NEED_HUMAN",
-                                    "failure_class": "model_unavailable"}
+                                    "failure_class": "model_unavailable",
+                                    "lease_epoch": lease_epoch,
+                                    "attempt_id": attempt_id}
                         try:
                             http_json(cfg, "POST",
                                       f"/v1/sessions/{sid}/abort",
@@ -1478,6 +1768,11 @@ def main():
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--base", default="http://127.0.0.1:8765")
     ap.add_argument("--lease-sec", type=int, default=600)
+    ap.add_argument("--worker-alive-sec", type=float, default=90,
+                    help="Phase 7: serve refuses session creation, "
+                         "re-submission and resume when no worker "
+                         "contact (role header) was seen within this "
+                         "many seconds; 0 disables the gate")
     ap.add_argument("--agy-timeout", type=int, default=900)
     ap.add_argument("--poll-sec", type=int, default=5)
     ap.add_argument("--heartbeat-sec", type=float, default=60)
